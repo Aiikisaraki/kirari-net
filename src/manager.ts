@@ -97,6 +97,7 @@ export type NetManagerEvents = {
      * 配置被组网同步：主机侧是「批准叶子改动后应用到本机」，
      * 叶子侧是「收到主机下发后应用」。两者都落到同一个回调。
      */
+    readSyncConfig?: () => Partial<Record<SyncField, string>>;
     onConfigChanged?: (patch: Partial<Record<SyncField, string>>, fromDeviceId: string) => void;
     /** 叶子收到主机下发的配置 */
     onConfigPush?: (frame: ConfigPush) => void;
@@ -439,6 +440,25 @@ export class NetManager {
                 },
                 {
                     onLog: (m) => this.log(m),
+                    onPaired: (deviceId) => {
+                        try {
+                            const current = this.events.readSyncConfig?.();
+                            if (!current) return;
+                            const patch: ConfigPush["patch"] = {};
+                            for (const key of SYNC_FIELDS) {
+                                if (this.state.syncWhitelist.includes(key) && typeof current[key] === "string") {
+                                    patch[key] = current[key];
+                                }
+                            }
+                            if (Object.keys(patch).length) {
+                                const frame: ConfigPush = { type: "config_push", v: PROTOCOL_VERSION,
+                                    fromDeviceId: this.identity.deviceId, patch };
+                                this.host?.replyTo(deviceId, frame);
+                            }
+                        } catch {
+                            this.log("[net] 读取或发送接入配置失败");
+                        }
+                    },
                     onMembersChanged: () => this.events.onSnapshot?.(this.snapshot()),
                     // 阶段 3：上行请求交给活锁路由
                     onRelayRequest: (req) => this.router?.handle(req) ?? false,
@@ -938,8 +958,6 @@ export class NetManager {
             patch: allowed,
         };
         this.host?.broadcast(frame);
-        // 主机自己也应用（叶子改了、白名单批准 → 主机的配置跟着变，保持全网一致）
-        this.events.onConfigChanged?.(allowed, fromDeviceId);
     }
 
     /**

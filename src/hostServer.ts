@@ -11,7 +11,7 @@
 
 import { WebSocketServer, type WebSocket } from "ws";
 import * as os from "node:os";
-import { NET_PORT, PROTOCOL_VERSION, parseClientFrame } from "./protocol";
+import { HEARTBEAT_TIMEOUT_MS, NET_PORT, PROTOCOL_VERSION, parseClientFrame } from "./protocol";
 import type { Hello, HelloAck, RelayPrompt } from "./protocol";
 import { isNetEnabled, getNetSecret, deriveKey, newSalt, seal, open, ReplayGuard } from "./secure";
 import type { MembersMessage, PairResponse, PongMessage, HostShutdown, RelayRequest, RelayBackfill, RelayBusy, ConfigReport, ClientFrame, EnrollRequest, ToolCapsReport, ToolResult } from "./protocol";
@@ -31,6 +31,7 @@ export type MemberInfo = {
 
 export type HostEvents = {
     /** 状态变化（成员增减、开关切换）—— 由调用方负责广播给 UI */
+    onPaired?: (deviceId: string) => void;
     onMembersChanged?: (members: MemberInfo[]) => void;
     /** 有叶子接入或离开，供日志与后续阶段扩展 */
     onLog?: (message: string) => void;
@@ -362,6 +363,20 @@ export class HostServer {
     private handleConnection(ws: WebSocket): void {
         /** 本连接是否已通过鉴权（配对或长期凭据）。未鉴权的连接只能发 pair。 */
         let authedDeviceId = "";
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        const markAlive = () => {
+            if (deadline) return deadline.refresh();
+            deadline = setTimeout(() => {
+                this.events.onLog?.("[net] 叶子心跳超时，断开连接");
+                ws.terminate();
+            }, HEARTBEAT_TIMEOUT_MS);
+        };
+        const activate = (id: string) => {
+            const previous = this.clients.get(id);
+            this.clients.set(id, ws);
+            if (previous && previous !== ws) previous.terminate();
+            markAlive();
+        };
         /**
          * 本连接绑定的设备标识。握手阶段建立（hello 里带来），
          * 用来取会话密钥。空串 = 还没握手。
@@ -465,6 +480,7 @@ export class HostServer {
         };
 
         ws.on("message", (data: unknown) => {
+            if (authedDeviceId && this.clients.get(authedDeviceId) !== ws) return;
             const raw = typeof data === "string" ? data : String(data);
 
             // ── 路径 0：密钥下发（enroll）—— 叶子手上还没有密钥时走这里 ──
@@ -484,7 +500,8 @@ export class HostServer {
             }
             // ── 路径 2：明文心跳 ──（未握手不发 pong）
             if (plain && plain.type === "ping") {
-                if (!connId) return;
+                if (!authedDeviceId || plain.deviceId !== authedDeviceId) return;
+                markAlive();
                 this.sendTo(ws, { type: "pong", v: PROTOCOL_VERSION, seq: this.nextSeq(), serverTime: Date.now() });
                 const m = this.state.members.find((x) => x.deviceId === connId);
                 if (m) this.setState(rememberLeaf(this.getState(), { ...m, lastSeenAt: Date.now() }));
@@ -498,6 +515,7 @@ export class HostServer {
 
             // ── 配对 ──
             if (frame.type === "pair") {
+                if (authedDeviceId) return;
                 const f = frame as { deviceId: string; deviceName: string; token: string };
                 const deviceId = String(f.deviceId || "").trim();
                 const deviceName = String(f.deviceName || "未命名设备").trim().slice(0, 24);
@@ -520,7 +538,7 @@ export class HostServer {
                     const now = Date.now();
                     authedDeviceId = deviceId;
                     clearTimeout(helloTimeout);
-                    this.clients.set(deviceId, ws);
+                    activate(deviceId);
                     this.onlineSince.set(deviceId, now);
                     this.setState(rememberLeaf(this.getState(), { ...known, lastSeenAt: now }));
                     this.send(ws, {
@@ -530,6 +548,7 @@ export class HostServer {
                         assignedName: known.assignedName || known.deviceName,
                         memberCount: this.state.members.length,
                     });
+                    this.events.onPaired?.(deviceId);
                     this.events.onLog?.(`[net] 设备已重连：${known.deviceName}（当前 ${this.clients.size} 台在线）`);
                     this.emitMembers();
                     return;
@@ -571,7 +590,7 @@ export class HostServer {
 
                 authedDeviceId = deviceId;
                 clearTimeout(helloTimeout);
-                this.clients.set(deviceId, ws);
+                activate(deviceId);
                 this.onlineSince.set(deviceId, now);
 
                 this.send(ws, {
@@ -581,6 +600,7 @@ export class HostServer {
                     assignedName: leaf.deviceName,
                     memberCount: this.state.members.length,
                 });
+                this.events.onPaired?.(deviceId);
                 this.events.onLog?.(`[net] 设备已接入：${leaf.deviceName}（当前 ${this.clients.size} 台在线）`);
                 this.emitMembers();
                 return;
@@ -648,6 +668,7 @@ export class HostServer {
             clearTimeout(helloTimeout);
             // 本连接的加密材料随连接一起丢掉（只删自己这一条 —— 若该设备已经
             // 换了新连接，新连接的材料挂在另一个 ws 上，不受影响）。
+            clearTimeout(deadline);
             this.conns.delete(ws);
             if (authedDeviceId && this.clients.get(authedDeviceId) === ws) {
                 this.clients.delete(authedDeviceId);

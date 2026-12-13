@@ -191,3 +191,37 @@ describe("组网配置同步（真实两端）", () => {
         expect(pushes[pushes.length - 1].patch.endpoint).toBe("https://b.example/v1");
     }, 15000);
 });
+
+it("中心下行静默时叶子回退，凭据重连后恢复白名单同步", async () => {
+    const pushes: ConfigPush[] = [];
+    let model = "initial";
+    const host = track(new NetManager(tmpDir("host"), {
+        readSyncConfig: () => ({ model, endpoint: "private", key: "excluded" }),
+    }));
+    expect((await host.startHosting()).ok).toBe(true);
+    host.setSyncWhitelist(["model"]);
+    const leaf = track(new NetManager(tmpDir("leaf"), { onConfigPush: f => pushes.push(f) }));
+    expect((await leaf.startFollowing(host.serializePairing(host.issuePairing()))).ok).toBe(true);
+    expect(await waitFor(() => pushes.length > 0)).toBe(true);
+    expect(pushes[0].patch).toEqual({ model: "initial" });
+    const socket = [...host["host"]!["clients"].values()][0];
+    socket.send = () => {};
+    expect(await waitFor(() => leaf.snapshot().leafStatus === "fallback")).toBe(true);
+    expect(await waitFor(() => host.snapshot().members.every(m => !m.online))).toBe(true);
+    model = "after-resume";
+    expect(leaf.resumeFollowing().ok).toBe(true);
+    expect(await waitFor(() => leaf.snapshot().leafStatus === "connected")).toBe(true);
+
+    expect(await waitFor(() => pushes.some(f => f.patch.model === "after-resume"))).toBe(true);
+    expect(pushes.every(f => !f.patch.endpoint)).toBe(true);
+}, 18000);
+
+it("叶子静默时中心主动摘除在线状态，保留配对", async () => {
+    const host = track(new NetManager(tmpDir("host")));
+    expect((await host.startHosting()).ok).toBe(true);
+    const leaf = track(new NetManager(tmpDir("leaf")));
+    expect((await leaf.startFollowing(host.serializePairing(host.issuePairing()))).ok).toBe(true);
+    leaf["leaf"]!["stopHeartbeat"]();
+    expect(host.snapshot().members.some(m => m.online)).toBe(true);
+    expect(await waitFor(() => host.snapshot().members.some(m => !m.online))).toBe(true);
+}, 14000);

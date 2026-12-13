@@ -15,6 +15,7 @@ import WebSocket from "ws";
 import {
     CONNECT_TIMEOUT_MS,
     HANDSHAKE_TIMEOUT_MS,
+    SYNC_FIELDS,
     HEARTBEAT_INTERVAL_MS,
     HEARTBEAT_TIMEOUT_MS,
     PROTOCOL_VERSION,
@@ -510,7 +511,6 @@ export class LeafClient {
             // ── 握手完成：现在才发身份、启动心跳 ──
             if (frame.type === "handshake_ok") {
                 this.clearConnectTimeout(); // 撤销握手超时，别在正常连上之后把它掐了
-                this.setStatus("connected");
                 this.sendFrame(ws, {
                     type: "pair",
                     v: PROTOCOL_VERSION,
@@ -521,13 +521,11 @@ export class LeafClient {
                     v2: PROTOCOL_VERSION,
                 });
                 this.pendingToken = "";
-                this.startHeartbeat();
-                this.flushBackfill();
+
                 return;
             }
 
             if (frame.type === "pong") {
-                this.setStatus("connected");
                 return;
             }
             if (frame.type === "pair_ok") {
@@ -536,8 +534,9 @@ export class LeafClient {
                     this.credential = frame.credential;
                     this.events.onLog?.("[net] 收到主机签发的新凭据，已更新");
                 }
-                this.setStatus("connected");
+                this.startHeartbeat();
                 this.armPongTimeout();
+                this.setStatus("connected");
                 this.flushBackfill();
                 // 首次配对：把结果交给 pair() 的等待循环
                 this.pairResult = { ok: true, credential: this.credential };
@@ -641,8 +640,7 @@ export class LeafClient {
                 // 发送失败，等 close 事件
                 return;
             }
-            // 规则 2：半开 —— 发完心跳等回应，超时即判定已死
-            this.armPongTimeout();
+            // 只有收到中心的有效帧才能延长存活时间。
         }, HEARTBEAT_INTERVAL_MS);
     }
 
@@ -651,7 +649,7 @@ export class LeafClient {
         this.pongTimer = setTimeout(() => {
             this.events.onLog?.("[net] 心跳超时，判定连接已失效");
             try {
-                this.ws?.close(4000, "heartbeat timeout");
+                this.ws?.terminate();
             } catch {
                 // 忽略
             }
@@ -771,7 +769,8 @@ export class LeafClient {
         if (!ws || ws.readyState !== 1) return false;
         const clean: Partial<Record<SyncField, string>> = {};
         let has = false;
-        for (const [k, v] of Object.entries(patch)) {
+        for (const k of SYNC_FIELDS) {
+            const v = patch[k];
             if (typeof v === "string") {
                 clean[k as SyncField] = v;
                 has = true;
