@@ -219,9 +219,11 @@ it("中心下行静默时叶子回退，凭据重连后恢复白名单同步", a
 it("叶子静默时中心主动摘除在线状态，保留配对", async () => {
     const host = track(new NetManager(tmpDir("host")));
     expect((await host.startHosting()).ok).toBe(true);
-    const leaf = track(new NetManager(tmpDir("leaf")));
+    const leaf = track(new NetManager(tmpDir("leaf"), { runtime: { product: "core", version: "1.4.0" } }));
     expect((await leaf.startFollowing(host.serializePairing(host.issuePairing()))).ok).toBe(true);
+    expect(host.snapshot().members.find(m => m.online)?.runtime).toEqual({ product: "core", version: "1.4.0" });
     leaf["leaf"]!["stopHeartbeat"]();
     expect(host.snapshot().members.some(m => m.online)).toBe(true);
     expect(await waitFor(() => host.snapshot().members.some(m => !m.online))).toBe(true);
+    expect(host.snapshot().members.find(m => !m.online)?.runtime).toBeUndefined();
 }, 14000);

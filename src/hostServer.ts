@@ -1,3 +1,4 @@
+import type { NodeRuntime } from "./protocol";
 // kirari-net · src/hostServer.ts
 // 主机端：监听固定端口，接受叶子配对与心跳，维持成员列表。
 //
@@ -23,6 +24,7 @@ import type { NetState, LeafCredential } from "./netStore";
 import { rememberLeaf, removeMember } from "./netStore";
 
 export type MemberInfo = {
+    runtime?: NodeRuntime;
     deviceId: string;
     name: string;
     online: boolean;
@@ -92,6 +94,7 @@ export class HostServer {
     /** deviceId → 在线连接 */
     private clients = new Map<string, WebSocket>();
     /** deviceId → 连接建立时间 */
+    private runtimeByDevice = new Map<string, NodeRuntime>();
     private onlineSince = new Map<string, number>();
     /** 单调递增序号：阶段 3 广播时携带，保证叶子端顺序 */
     private seq = 0;
@@ -153,6 +156,7 @@ export class HostServer {
             deviceId: id,
             name: this.displayNameOf(id),
             online: true,
+            runtime: this.runtimeByDevice.get(id),
             since: this.onlineSince.get(id) ?? Date.now(),
         }));
         return [...online, ...offline];
@@ -218,6 +222,7 @@ export class HostServer {
         this.wss = null;
         this.clients.clear();
         this.onlineSince.clear();
+        this.runtimeByDevice.clear();
 
         setTimeout(() => {
             for (const ws of clients) {
@@ -248,6 +253,7 @@ export class HostServer {
                 // 忽略
             }
             this.clients.delete(deviceId);
+            this.runtimeByDevice.delete(deviceId);
         }
         if (existed) {
             this.events.onLog?.(`[net] 已移除设备 ${this.displayNameOf(deviceId)}`);
@@ -258,7 +264,7 @@ export class HostServer {
 
     /** 广播成员列表变化给所有叶子。 */
     emitMembers(): void {
-        const frame: MembersMessage = { type: "members", v: PROTOCOL_VERSION, members: this.members() };
+        const frame: MembersMessage = { type: "members", v: PROTOCOL_VERSION, members: this.members().map(({ deviceId, name, online, since }) => ({ deviceId, name, online, since })) };
         this.broadcast(frame);
         this.events.onMembersChanged?.(this.members());
     }
@@ -371,7 +377,14 @@ export class HostServer {
                 ws.terminate();
             }, HEARTBEAT_TIMEOUT_MS);
         };
-        const activate = (id: string) => {
+        const activate = (id: string, runtime: Partial<NodeRuntime> | undefined) => {
+            this.runtimeByDevice.delete(id);
+            const product = runtime?.product;
+            const version = runtime?.version;
+            if ((product === "core" || product === "desktop") &&
+                typeof version === "string" && /^[\w.+-]{1,64}$/.test(version)) {
+                this.runtimeByDevice.set(id, { product, version });
+            }
             const previous = this.clients.get(id);
             this.clients.set(id, ws);
             if (previous && previous !== ws) previous.terminate();
@@ -516,7 +529,7 @@ export class HostServer {
             // ── 配对 ──
             if (frame.type === "pair") {
                 if (authedDeviceId) return;
-                const f = frame as { deviceId: string; deviceName: string; token: string };
+                const f = frame as { deviceId: string; deviceName: string; token: string; runtime?: NodeRuntime };
                 const deviceId = String(f.deviceId || "").trim();
                 const deviceName = String(f.deviceName || "未命名设备").trim().slice(0, 24);
                 const token = String(f.token || "").trim();
@@ -538,7 +551,7 @@ export class HostServer {
                     const now = Date.now();
                     authedDeviceId = deviceId;
                     clearTimeout(helloTimeout);
-                    activate(deviceId);
+                    activate(deviceId, f.runtime);
                     this.onlineSince.set(deviceId, now);
                     this.setState(rememberLeaf(this.getState(), { ...known, lastSeenAt: now }));
                     this.send(ws, {
@@ -590,7 +603,7 @@ export class HostServer {
 
                 authedDeviceId = deviceId;
                 clearTimeout(helloTimeout);
-                activate(deviceId);
+                activate(deviceId, f.runtime);
                 this.onlineSince.set(deviceId, now);
 
                 this.send(ws, {
@@ -654,7 +667,14 @@ export class HostServer {
 
             // ── 远程工具执行（阶段 5）──
             if (frame.type === "tool_caps_report") {
-                this.events.onToolCapsReport?.(frame as ToolCapsReport);
+                const report = frame as ToolCapsReport;
+                if (report.deviceId !== authedDeviceId || !Array.isArray(report.mcpServers) || !Array.isArray(report.skills)) return;
+                if (Array.isArray(report.environment)) {
+                    report.environment = report.environment.includes("display-layout") ? ["display-layout"] : [];
+                } else {
+                    delete report.environment;
+                }
+                this.events.onToolCapsReport?.(report);
                 return;
             }
 
@@ -673,6 +693,7 @@ export class HostServer {
             if (authedDeviceId && this.clients.get(authedDeviceId) === ws) {
                 this.clients.delete(authedDeviceId);
                 this.onlineSince.delete(authedDeviceId);
+                this.runtimeByDevice.delete(authedDeviceId);
                 this.events.onLog?.(`[net] 设备已离线：${this.displayNameOf(authedDeviceId)}`);
                 this.emitMembers();
             }

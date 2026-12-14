@@ -147,7 +147,10 @@ export type EnrollFail = {
 };
 
 /** 配对：用一次性配对码换一个长期凭据。 */
+export type NodeRuntime = { product: "core" | "desktop"; version: string };
+
 export type PairRequest = {
+    runtime?: NodeRuntime;
     type: "pair";
     v: number;
     /** 本机设备标识（持久化生成，不可变） */
@@ -409,6 +412,8 @@ export type ToolCapsReport = {
     type: "tool_caps_report";
     v: number;
     deviceId: string;
+    /** 当前可用的环境感知能力。只上报能力名称。 */
+    environment?: "display-layout"[];
     /** 本机可执行的 MCP server 名称 */
     mcpServers: string[];
     /** 本机可执行的 skill id */

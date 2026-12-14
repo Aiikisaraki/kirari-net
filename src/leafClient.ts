@@ -1,3 +1,4 @@
+import type { NodeRuntime } from "./protocol";
 // kirari-net · src/leafClient.ts
 // 叶子端：连主机、发心跳、断线自动回退独立工作。
 //
@@ -30,6 +31,7 @@ import { randomBytes } from "crypto";
 export type LeafStatus = "idle" | "connecting" | "paired" | "connected" | "fallback";
 
 export type LeafEvents = {
+    runtime?: NodeRuntime;
     /** 状态变化，供 UI 显示 */
     onStatus?: (status: LeafStatus, detail?: string) => void;
     /** 掉线回退。reason 是给用户看的大白话 */
@@ -513,6 +515,7 @@ export class LeafClient {
                 this.clearConnectTimeout(); // 撤销握手超时，别在正常连上之后把它掐了
                 this.sendFrame(ws, {
                     type: "pair",
+                    runtime: this.events.runtime,
                     v: PROTOCOL_VERSION,
                     deviceId: this.deviceId,
                     deviceName: this.deviceName,
@@ -797,6 +800,7 @@ export class LeafClient {
      * 返回 false 表示当前没连上主机；连上后由上层在握手完成时再调一次即可。
      */
     reportToolCaps(caps: {
+        environment?: "display-layout"[];
         mcpServers: string[];
         skills: string[];
         toolNames?: { name: string; source: "mcp" | "skill"; owner: string }[];
@@ -807,6 +811,7 @@ export class LeafClient {
             type: "tool_caps_report",
             v: PROTOCOL_VERSION,
             deviceId: this.deviceId,
+            environment: caps.environment,
             mcpServers: Array.isArray(caps.mcpServers) ? caps.mcpServers : [],
             skills: Array.isArray(caps.skills) ? caps.skills : [],
             toolNames: Array.isArray(caps.toolNames) ? caps.toolNames : undefined,

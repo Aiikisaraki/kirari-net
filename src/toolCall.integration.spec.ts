@@ -96,6 +96,7 @@ describe("阶段 5 · 远程工具执行（真实两端）", () => {
         expect(typeof leaf.reportToolCaps).toBe("function");
 
         const caps = {
+            environment: ["display-layout" as const],
             mcpServers: ["filesystem", "github"],
             skills: ["demo-skill"],
             toolNames: [
@@ -111,6 +112,14 @@ describe("阶段 5 · 远程工具执行（真实两端）", () => {
         const stored = hostMgr.toolCapsOf(leaf.snapshot().deviceId);
         expect(stored.mcpServers).toEqual(["filesystem", "github"]);
         expect(stored.skills).toEqual(["demo-skill"]);
+        expect(stored.environment).toEqual(["display-layout"]);
+        leaf.reportToolCaps({ mcpServers: [], skills: [], toolNames: [] });
+        expect(await waitFor(() => host.toolCapsOf(leaf.snapshot().deviceId)?.toolNames?.length === 0)).toBe(true);
+        expect(host.allToolCaps()[0].skills).toEqual([]);
+        leaf.reportToolCaps(caps);
+        expect(await waitFor(() => host.toolCapsOf(leaf.snapshot().deviceId)?.toolNames?.length === 2)).toBe(true);
+        leaf.leaveHost();
+        expect(await waitFor(() => !hostMgr.toolCapsOf(leaf.snapshot().deviceId))).toBe(true);
         expect(reports).toEqual([]); // 没用到底层事件，占位说明
     }, 20000);
 

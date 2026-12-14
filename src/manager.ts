@@ -1,3 +1,4 @@
+import type { NodeRuntime } from "./protocol";
 // kirari-net · src/manager.ts
 // 组网门面：把身份、状态、主机端、叶子端串成一条可用的链路。
 //
@@ -70,6 +71,7 @@ export type NetSnapshot = {
 };
 
 export type NetManagerEvents = {
+    runtime?: NodeRuntime;
     onSnapshot?: (snap: NetSnapshot) => void;
     /** 自动退出组网时要告知用户（避免误以为程序崩了） */
     onFallbackNotice?: (message: string) => void;
@@ -441,6 +443,7 @@ export class NetManager {
                 {
                     onLog: (m) => this.log(m),
                     onPaired: (deviceId) => {
+                        this.toolCaps.delete(deviceId);
                         try {
                             const current = this.events.readSyncConfig?.();
                             if (!current) return;
@@ -459,7 +462,13 @@ export class NetManager {
                             this.log("[net] 读取或发送接入配置失败");
                         }
                     },
-                    onMembersChanged: () => this.events.onSnapshot?.(this.snapshot()),
+                    onMembersChanged: (members) => {
+                        const online = new Set(members.filter(m => m.online).map(m => m.deviceId));
+                        for (const id of this.toolCaps.keys()) {
+                            if (!online.has(id)) this.toolCaps.delete(id);
+                        }
+                        this.events.onSnapshot?.(this.snapshot());
+                    },
                     // 阶段 3：上行请求交给活锁路由
                     onRelayRequest: (req) => this.router?.handle(req) ?? false,
                     onRelayBackfill: (msg) => void this.router?.handleBackfill(msg),
@@ -474,6 +483,7 @@ export class NetManager {
                     onToolCapsReport: (msg) => {
                         this.toolCaps.set(msg.deviceId, msg);
                         this.events.onToolCaps?.(msg);
+                        this.events.onSnapshot?.(this.snapshot());
                         const n = (msg.toolNames?.length ?? 0) + msg.mcpServers.length + msg.skills.length;
                         this.log(
                             `[net] ${msg.deviceId.slice(0, 8)} 上报可远程调用能力：` +
@@ -521,6 +531,7 @@ export class NetManager {
      */
     private createLeaf(): LeafClient {
         return new LeafClient(this.identity.deviceId, this.identity.name, {
+            runtime: this.events.runtime,
             onLog: (m) => this.log(m),
             onStatus: () => this.events.onSnapshot?.(this.snapshot()),
             onMembers: () => this.events.onSnapshot?.(this.snapshot()),
@@ -885,6 +896,7 @@ export class NetManager {
 
     /** 叶子侧：上报本机工具能力（连上主机后调用一次即可）。 */
     reportToolCaps(caps: {
+        environment?: ToolCapsReport["environment"];
         mcpServers: string[];
         skills: string[];
         toolNames?: { name: string; source: "mcp" | "skill"; owner: string }[];
