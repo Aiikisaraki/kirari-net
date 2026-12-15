@@ -138,6 +138,10 @@ export class LeafClient {
      * 重放会让其他叶子看到重复内容，还等于白花主机的额度。
      */
     private pendingBackfill: { sessionId: string; entries: RelayBackfill["entries"] }[] = [];
+    private lastConfigVersion = 0;
+    private lastConfigAt = 0;
+    private lastConfigError = "";
+    private lastBackfillAckAt = 0;
 
     constructor(deviceId: string, deviceName: string, events: LeafEvents = {}) {
         this.deviceId = deviceId;
@@ -591,12 +595,32 @@ export class LeafClient {
             }
             if (frame.type === "config_push") {
                 // 主机批准下发的配置：写进本机即生效
-                this.events.onConfigPush?.(frame as ConfigPush);
+                const push = frame as ConfigPush;
+                let error = "";
+                try {
+                    this.events.onConfigPush?.(push);
+                } catch {
+                    error = "应用配置失败";
+                }
+                this.lastConfigVersion = Number.isInteger(push.version) ? Number(push.version) : 0;
+                this.lastConfigAt = Date.now();
+                this.lastConfigError = error;
+                this.sendFrame(ws, {
+                    type: "config_ack",
+                    v: PROTOCOL_VERSION,
+                    deviceId: this.deviceId,
+                    version: this.lastConfigVersion,
+                    applied: error ? [] : Object.keys(push.patch || {}),
+                    ...(error ? { error } : {}),
+                    at: this.lastConfigAt,
+                });
+                if (error) this.events.onLog?.("[net] 应用主机下发的配置失败");
                 return;
             }
             if (frame.type === "relay_backfill_ack") {
                 // 主机确认收到补传，可以清本地待补队列了
                 this.pendingBackfill = [];
+                this.lastBackfillAckAt = Date.now();
                 this.events.onLog?.(`[net] 补传已被主机接收（${frame.count} 条）`);
                 return;
             }
@@ -791,6 +815,23 @@ export class LeafClient {
     /** 待补传的条数（给 UI 显示「有 N 条待同步」） */
     pendingBackfillCount(): number {
         return this.pendingBackfill.reduce((n, b) => n + b.entries.length, 0);
+    }
+
+    /** 叶子侧同步进度（给 UI / 自检用）：配置下发应用情况 + 补传队列。 */
+    syncStatus(): {
+        pendingBackfill: number;
+        configVersion: number;
+        configAppliedAt: number;
+        configError: string;
+        backfillAckAt: number;
+    } {
+        return {
+            pendingBackfill: this.pendingBackfillCount(),
+            configVersion: this.lastConfigVersion,
+            configAppliedAt: this.lastConfigAt,
+            configError: this.lastConfigError,
+            backfillAckAt: this.lastBackfillAckAt,
+        };
     }
 
     /**

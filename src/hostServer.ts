@@ -15,7 +15,7 @@ import * as os from "node:os";
 import { HEARTBEAT_TIMEOUT_MS, NET_PORT, PROTOCOL_VERSION, parseClientFrame } from "./protocol";
 import type { Hello, HelloAck, RelayPrompt } from "./protocol";
 import { isNetEnabled, getNetSecret, deriveKey, newSalt, seal, open, ReplayGuard } from "./secure";
-import type { MembersMessage, PairResponse, PongMessage, HostShutdown, RelayRequest, RelayBackfill, RelayBusy, ConfigReport, ClientFrame, EnrollRequest, ToolCapsReport, ToolResult } from "./protocol";
+import type { MembersMessage, PairResponse, PongMessage, HostShutdown, RelayRequest, RelayBackfill, RelayBusy, ConfigReport, ConfigAck, ClientFrame, EnrollRequest, ToolCapsReport, ToolResult } from "./protocol";
 import { filterWhitelisted } from "./netStore";
 import type { SyncField } from "./protocol";
 import { randomToken, verifyPairing } from "./pairingCode";
@@ -29,6 +29,8 @@ export type MemberInfo = {
     name: string;
     online: boolean;
     since: number;
+    /** 最近一次收到心跳/配对的时刻（离线成员保留最后一次） */
+    lastSeenAt?: number;
 };
 
 export type HostEvents = {
@@ -53,6 +55,8 @@ export type HostEvents = {
      *    这样用户调整白名单立刻生效，不必等叶子重新连接。
      */
     onConfigReport?: (msg: ConfigReport, allowed: Partial<Record<SyncField, string>>) => void;
+    /** 叶子确认配置下发（成功/失败都回执） */
+    onConfigAck?: (msg: ConfigAck) => void;
     /**
      * 叶子上报「我这边有哪些可远程调用的工具」（阶段 5）。
      *
@@ -77,6 +81,17 @@ type ConnCrypto = {
     /** 本连接发出的加密帧自增序号 */
     txSeq: number;
 };
+
+function sanitizeRuntime(runtime: unknown): NodeRuntime | undefined {
+    const r = runtime as Partial<NodeRuntime> | null | undefined;
+    const product = r?.product;
+    const version = r?.version;
+    if ((product === "core" || product === "desktop") &&
+        typeof version === "string" && /^[\w.+-]{1,64}$/.test(version)) {
+        return { product, version };
+    }
+    return undefined;
+}
 
 export class HostServer {
     private wss: WebSocketServer | null = null;
@@ -151,14 +166,18 @@ export class HostServer {
     members(): MemberInfo[] {
         const offline = this.state.members
             .filter((m) => !this.clients.has(m.deviceId))
-            .map((m) => ({ deviceId: m.deviceId, name: m.assignedName || m.deviceName, online: false, since: m.issuedAt }));
-        const online = [...this.clients.keys()].map((id) => ({
-            deviceId: id,
-            name: this.displayNameOf(id),
-            online: true,
-            runtime: this.runtimeByDevice.get(id),
-            since: this.onlineSince.get(id) ?? Date.now(),
-        }));
+            .map((m) => ({ deviceId: m.deviceId, name: m.assignedName || m.deviceName, online: false, since: m.issuedAt, runtime: m.runtime, lastSeenAt: m.lastSeenAt }));
+        const online = [...this.clients.keys()].map((id) => {
+            const saved = this.state.members.find((m) => m.deviceId === id);
+            return {
+                deviceId: id,
+                name: this.displayNameOf(id),
+                online: true,
+                runtime: this.runtimeByDevice.get(id) || saved?.runtime,
+                since: this.onlineSince.get(id) ?? Date.now(),
+                lastSeenAt: saved?.lastSeenAt,
+            };
+        });
         return [...online, ...offline];
     }
 
@@ -264,7 +283,15 @@ export class HostServer {
 
     /** 广播成员列表变化给所有叶子。 */
     emitMembers(): void {
-        const frame: MembersMessage = { type: "members", v: PROTOCOL_VERSION, members: this.members().map(({ deviceId, name, online, since }) => ({ deviceId, name, online, since })) };
+        const frame: MembersMessage = {
+            type: "members",
+            v: PROTOCOL_VERSION,
+            members: this.members().map(({ deviceId, name, online, since, runtime, lastSeenAt }) => ({
+                deviceId, name, online, since,
+                ...(runtime ? { runtime } : {}),
+                ...(lastSeenAt ? { lastSeenAt } : {}),
+            })),
+        };
         this.broadcast(frame);
         this.events.onMembersChanged?.(this.members());
     }
@@ -379,12 +406,8 @@ export class HostServer {
         };
         const activate = (id: string, runtime: Partial<NodeRuntime> | undefined) => {
             this.runtimeByDevice.delete(id);
-            const product = runtime?.product;
-            const version = runtime?.version;
-            if ((product === "core" || product === "desktop") &&
-                typeof version === "string" && /^[\w.+-]{1,64}$/.test(version)) {
-                this.runtimeByDevice.set(id, { product, version });
-            }
+            const clean = sanitizeRuntime(runtime);
+            if (clean) this.runtimeByDevice.set(id, clean);
             const previous = this.clients.get(id);
             this.clients.set(id, ws);
             if (previous && previous !== ws) previous.terminate();
@@ -549,11 +572,12 @@ export class HostServer {
                 );
                 if (known) {
                     const now = Date.now();
+                    const runtime = sanitizeRuntime(f.runtime) || known.runtime;
                     authedDeviceId = deviceId;
                     clearTimeout(helloTimeout);
                     activate(deviceId, f.runtime);
                     this.onlineSince.set(deviceId, now);
-                    this.setState(rememberLeaf(this.getState(), { ...known, lastSeenAt: now }));
+                    this.setState(rememberLeaf(this.getState(), { ...known, lastSeenAt: now, ...(runtime ? { runtime } : {}) }));
                     this.send(ws, {
                         type: "pair_ok",
                         v: PROTOCOL_VERSION,
@@ -588,6 +612,7 @@ export class HostServer {
                     credential,
                     issuedAt: now,
                     lastSeenAt: now,
+                    ...(sanitizeRuntime(f.runtime) ? { runtime: sanitizeRuntime(f.runtime) } : {}),
                 };
                 this.setState(rememberLeaf(this.getState(), leaf));
                 // 把用掉的配对码标记为已使用（同时仍允许同一设备用它重连，见 verifyPairing）
@@ -662,6 +687,21 @@ export class HostServer {
                         `[net] 收到 ${msg.deviceId.slice(0, 8)} 的配置上报，但都不在同步范围内，已忽略`,
                     );
                 }
+                return;
+            }
+
+            if (frame.type === "config_ack") {
+                const msg = frame as ConfigAck;
+                if (msg.deviceId && msg.deviceId !== authedDeviceId) return;
+                this.events.onConfigAck?.({
+                    type: "config_ack",
+                    v: PROTOCOL_VERSION,
+                    deviceId: authedDeviceId,
+                    version: Number.isInteger(msg.version) ? Number(msg.version) : 0,
+                    applied: Array.isArray(msg.applied) ? msg.applied.filter((f): f is SyncField => typeof f === "string") : [],
+                    ...(typeof msg.error === "string" && msg.error ? { error: msg.error.slice(0, 200) } : {}),
+                    at: Number.isFinite(msg.at) ? Number(msg.at) : Date.now(),
+                });
                 return;
             }
 

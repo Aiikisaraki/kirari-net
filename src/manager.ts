@@ -43,11 +43,40 @@ import {
 } from "./pairingCode";
 import type { PairingCode, ExpiryKey } from "./pairingCode";
 import { NET_PORT, PROTOCOL_VERSION, SYNC_FIELDS } from "./protocol";
-import type { RelayPrompt, RelayResult, RelayBusy, RelayDelta, RelayBackfill, ConfigPush, SyncField, KbPassage, ToolCall, ToolCapsReport } from "./protocol";
+import type { RelayPrompt, RelayResult, RelayBusy, RelayDelta, RelayBackfill, ConfigPush, ConfigAck, SyncField, KbPassage, ToolCall, ToolCapsReport } from "./protocol";
 import { RelayRouter } from "./relayRouter";
 import type { RelayExecutor } from "./relayRouter";
 import { isNetEnabled, setNetSecret, newNetSecret } from "./secure";
 import { setEnrolledSecret, setOwnSecret, storedSecret, forgetEnrolledSecret } from "./netStore";
+export type NetMemberCapabilities = {
+    environment?: ToolCapsReport["environment"];
+    mcpServers: string[];
+    skills: string[];
+    toolNames?: ToolCapsReport["toolNames"];
+    /** 主机最近一次收到能力上报的时刻 */
+    updatedAt: number;
+    /** 节点当前离线：展示的是最后一次已知能力，不能用于路由 */
+    stale: boolean;
+};
+
+export type NetMemberSync = {
+    /** 主机最近一次向该节点下发配置时的版本 */
+    expectedConfigVersion?: number;
+    /** 节点确认已应用的版本 */
+    ackedConfigVersion?: number;
+    configAppliedAt?: number;
+    configError?: string;
+    inSync?: boolean;
+    /** 主机已确认入库的离线补传条数/时刻 */
+    backfillReceived?: number;
+    backfillAt?: number;
+};
+
+export type NetMemberInfo = MemberInfo & {
+    capabilities?: NetMemberCapabilities;
+    sync?: NetMemberSync;
+};
+
 export type NetSnapshot = {
     role: NetRole;
     deviceId: string;
@@ -59,11 +88,13 @@ export type NetSnapshot = {
     /** 主机侧：已生成的配对码 */
     pairings: { id: string; name: string; expiresAt: number; remaining: string; usedBy: string | null; revoked: boolean }[];
     /** 主机侧：成员 */
-    members: MemberInfo[];
+    members: NetMemberInfo[];
     /** 叶子侧：连接状态 */
     leafStatus?: LeafStatus;
     /** 叶子侧：待补传的离线对话条数 */
     pendingBackfill?: number;
+    /** 叶子侧：配置下发应用情况与补传队列进度 */
+    leafSync?: ReturnType<LeafClient["syncStatus"]>;
     /** 主机侧：出口忙不忙 */
     relay?: { running: number; queued: number; maxConcurrent: number; maxQueue: number } | null;
     /** 主机侧：配置同步白名单 */
@@ -170,7 +201,16 @@ export class NetManager {
      * deviceId → 能力清单。叶子重连或装了新 MCP 会重新上报，后来者覆盖。
      * 主机据此回答「这台设备能不能跑这个工具」，避免盲目转发等超时。
      */
-    private toolCaps = new Map<string, ToolCapsReport>();
+    private toolCaps = new Map<string, ToolCapsReport & { receivedAt: number }>();
+    private memberSync = new Map<string, {
+        expectedConfigVersion?: number;
+        ackedConfigVersion?: number;
+        configAppliedAt?: number;
+        configError?: string;
+        backfillReceived?: number;
+        backfillAt?: number;
+    }>();
+    private configVersion = 0;
     /**
      * 主机侧：已发出、等待叶子回结果的工具调用。
      *
@@ -293,12 +333,17 @@ export class NetManager {
                     replyTo: (deviceId, frame) => this.host?.replyTo(deviceId, frame),
                     onBackfill: async (msg) => {
                         await this.backfillSink?.(msg);
+                        const sync = this.memberSync.get(msg.deviceId) || {};
+                        sync.backfillReceived = (sync.backfillReceived || 0) + msg.entries.length;
+                        sync.backfillAt = Date.now();
+                        this.memberSync.set(msg.deviceId, sync);
                         // 回执让叶子清掉本地待补队列
                         this.host?.replyTo(msg.deviceId, {
                             type: "relay_backfill_ack",
                             v: PROTOCOL_VERSION,
                             count: msg.entries.length,
                         });
+                        this.events.onSnapshot?.(this.snapshot());
                     },
                     onLog: (m) => this.log(m),
                 },
@@ -338,6 +383,34 @@ export class NetManager {
 
     // ── 查询 ────────────────────────────────────────────────────
 
+    private memberViews(): NetMemberInfo[] {
+        const base = this.host ? this.host.members() : [];
+        return base.map((member) => {
+            const caps = this.toolCaps.get(member.deviceId);
+            const sync = this.memberSync.get(member.deviceId);
+            const view: NetMemberInfo = { ...member };
+            if (caps) {
+                view.capabilities = {
+                    ...(caps.environment ? { environment: caps.environment } : {}),
+                    mcpServers: [...caps.mcpServers],
+                    skills: [...caps.skills],
+                    ...(caps.toolNames ? { toolNames: caps.toolNames.map((item) => ({ ...item })) } : {}),
+                    updatedAt: caps.receivedAt,
+                    stale: !member.online,
+                };
+            }
+            if (sync) {
+                view.sync = {
+                    ...sync,
+                    ...(sync.expectedConfigVersion !== undefined
+                        ? { inSync: sync.ackedConfigVersion === sync.expectedConfigVersion && !sync.configError }
+                        : {}),
+                };
+            }
+            return view;
+        });
+    }
+
     snapshot(): NetSnapshot {
         const address =
             this.state.role === "leaf" && this.state.hostAddress
@@ -358,9 +431,10 @@ export class NetManager {
                 usedBy: p.usedBy,
                 revoked: p.revoked,
             })),
-            members: this.host ? this.host.members() : [],
+            members: this.memberViews(),
             leafStatus: this.leaf?.getStatus(),
             pendingBackfill: this.leaf?.pendingBackfillCount(),
+            leafSync: this.leaf?.syncStatus(),
             relay: this.relayStats(),
             syncWhitelist: this.state.role === "host" ? [...this.state.syncWhitelist] : undefined,
         };
@@ -444,6 +518,11 @@ export class NetManager {
                     onLog: (m) => this.log(m),
                     onPaired: (deviceId) => {
                         this.toolCaps.delete(deviceId);
+                        const prevSync = this.memberSync.get(deviceId);
+                        this.memberSync.set(deviceId, prevSync
+                            ? { ...(prevSync.backfillReceived !== undefined ? { backfillReceived: prevSync.backfillReceived } : {}),
+                                ...(prevSync.backfillAt !== undefined ? { backfillAt: prevSync.backfillAt } : {}) }
+                            : {});
                         try {
                             const current = this.events.readSyncConfig?.();
                             if (!current) return;
@@ -455,18 +534,17 @@ export class NetManager {
                             }
                             if (Object.keys(patch).length) {
                                 const frame: ConfigPush = { type: "config_push", v: PROTOCOL_VERSION,
-                                    fromDeviceId: this.identity.deviceId, patch };
+                                    fromDeviceId: this.identity.deviceId, patch, version: this.configVersion };
+                                const sync = this.memberSync.get(deviceId) || {};
+                                sync.expectedConfigVersion = this.configVersion;
+                                this.memberSync.set(deviceId, sync);
                                 this.host?.replyTo(deviceId, frame);
                             }
                         } catch {
                             this.log("[net] 读取或发送接入配置失败");
                         }
                     },
-                    onMembersChanged: (members) => {
-                        const online = new Set(members.filter(m => m.online).map(m => m.deviceId));
-                        for (const id of this.toolCaps.keys()) {
-                            if (!online.has(id)) this.toolCaps.delete(id);
-                        }
+                    onMembersChanged: () => {
                         this.events.onSnapshot?.(this.snapshot());
                     },
                     // 阶段 3：上行请求交给活锁路由
@@ -481,15 +559,38 @@ export class NetManager {
                     },
                     // 阶段 5：叶子报了它有哪些可远程调用的工具
                     onToolCapsReport: (msg) => {
-                        this.toolCaps.set(msg.deviceId, msg);
+                        const previous = this.toolCaps.get(msg.deviceId);
+                        const next = { ...msg, receivedAt: Date.now() };
+                        this.toolCaps.set(msg.deviceId, next);
                         this.events.onToolCaps?.(msg);
                         this.events.onSnapshot?.(this.snapshot());
                         const n = (msg.toolNames?.length ?? 0) + msg.mcpServers.length + msg.skills.length;
+                        const changed = !previous ||
+                            JSON.stringify([previous.mcpServers, previous.skills, previous.environment || [], previous.toolNames || []]) !==
+                            JSON.stringify([msg.mcpServers, msg.skills, msg.environment || [], msg.toolNames || []]);
                         this.log(
-                            `[net] ${msg.deviceId.slice(0, 8)} 上报可远程调用能力：` +
+                            `[net] ${msg.deviceId.slice(0, 8)} ${changed ? "能力已更新" : "能力已确认"}：` +
                                 `MCP ${msg.mcpServers.length} 个、skill ${msg.skills.length} 个` +
                                 (n ? "" : "（这台设备没有可远程调用的工具）"),
                         );
+                    },
+                    onConfigAck: (msg: ConfigAck) => {
+                        const prev = this.memberSync.get(msg.deviceId) || {};
+                        const next = {
+                            ...prev,
+                            ackedConfigVersion: msg.version,
+                            configAppliedAt: msg.at,
+                            ...(msg.error ? { configError: msg.error } : { configError: undefined }),
+                        };
+                        this.memberSync.set(msg.deviceId, next);
+                        if (msg.error) {
+                            this.log(`[net] ${msg.deviceId.slice(0, 8)} 应用配置失败：${msg.error}`);
+                        } else if (prev.expectedConfigVersion !== undefined && prev.expectedConfigVersion !== msg.version) {
+                            this.log(`[net] ${msg.deviceId.slice(0, 8)} 确认的配置版本 v${msg.version} 与期望 v${prev.expectedConfigVersion} 不一致`);
+                        } else {
+                            this.log(`[net] ${msg.deviceId.slice(0, 8)} 已同步配置 v${msg.version}`);
+                        }
+                        this.events.onSnapshot?.(this.snapshot());
                     },
                     // 阶段 5：叶子回传工具结果 → 兑现等待中的调用
                     onToolResult: (msg) => {
@@ -670,6 +771,8 @@ export class NetManager {
     /** 移除设备：作废其长期凭据，之后再也连不上（与「退出组网」语义不同）。 */
     removeDevice(deviceId: string): boolean {
         const ok = this.host?.kick(deviceId) ?? false;
+        this.toolCaps.delete(deviceId);
+        this.memberSync.delete(deviceId);
         // kick() 内部已通过 onStateChanged 回流状态并落盘，这里只在
         // 「设备只存在于持久层、当前不在线」时补一次清理。
         if (!this.state.members.some((m) => m.deviceId === deviceId)) {
@@ -963,11 +1066,19 @@ export class NetManager {
     private broadcastConfig(patch: Partial<Record<SyncField, string>>, fromDeviceId: string): void {
         const allowed = filterWhitelisted(this.state, patch);
         if (!Object.keys(allowed).length) return;
+        this.configVersion += 1;
+        for (const member of this.host?.members() || []) {
+            if (!member.online) continue;
+            const sync = this.memberSync.get(member.deviceId) || {};
+            sync.expectedConfigVersion = this.configVersion;
+            this.memberSync.set(member.deviceId, sync);
+        }
         const frame: ConfigPush = {
             type: "config_push",
             v: PROTOCOL_VERSION,
             fromDeviceId,
             patch: allowed,
+            version: this.configVersion,
         };
         this.host?.broadcast(frame);
     }
@@ -1025,6 +1136,7 @@ export class NetManager {
         }
         this.pendingToolCalls.clear();
         this.toolCaps.clear();
+        this.memberSync.clear();
     }
 }
 

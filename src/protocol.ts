@@ -200,7 +200,11 @@ export type PongMessage = {
 export type MembersMessage = {
     type: "members";
     v: number;
-    members: { deviceId: string; name: string; online: boolean; since: number }[];
+    members: {
+        deviceId: string; name: string; online: boolean; since: number;
+        runtime?: NodeRuntime;
+        lastSeenAt?: number;
+    }[];
 };
 
 /**
@@ -389,6 +393,21 @@ export type ConfigPush = {
     /** 来源："host" 或某个叶子 deviceId（叶子改了、主机批准后转发） */
     fromDeviceId: string;
     patch: Partial<Record<SyncField, string>>;
+    /** 主机侧配置版本（单调递增）；旧主机不带时为 0，回执仍可配对 */
+    version?: number;
+};
+
+/** 叶子 → 主机：已收到并尝试应用配置下发。 */
+export type ConfigAck = {
+    type: "config_ack";
+    v: number;
+    deviceId: string;
+    version: number;
+    /** 成功应用的字段 */
+    applied: SyncField[];
+    /** 应用失败原因（ok 时不存在） */
+    error?: string;
+    at: number;
 };
 
 // ── 远程工具执行（阶段 5）────────────────────────────────────────
@@ -489,6 +508,7 @@ export type ClientFrame =
     | RelayRequest
     | RelayBackfill
     | ConfigReport
+    | ConfigAck
     | ToolCapsReport
     | ToolResult;
 

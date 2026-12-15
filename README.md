@@ -90,6 +90,15 @@ if (out.ok) { /* out.frame.speech / out.frame.emotion */ }
 | `relayRouter.ts` | 活锁路由：排队 + 限流 + 单份回复广播。**不依赖 AI 引擎** |
 | `manager.ts` | 门面：把上面这些串成一条可用链路 |
 
+### 中心可见状态与同步进度
+
+`NetSnapshot.members` 中每台设备包含 `online`、`runtime`、`lastSeenAt`、`capabilities` 与 `sync`：
+
+- 成员的 `runtime` 会随配对/重连持久化，离线后仍能看出它是什么端、什么版本、最近何时在线；在线状态只由当前心跳连接决定，心跳超时会立即摘除在线标记。
+- 叶子上报的 `tool_caps_report` 会标记 `updatedAt`；离线后保留最后一次已知能力并标 `stale: true`，仅用于展示，不能用于远程调用路由。叶子能力变化会重新上报并刷新主机视图。
+- 主机配置下发带递增 `version`；叶子应用后回 `config_ack`（含成功应用字段或失败原因），主机在 `sync` 中给出 `expectedConfigVersion`、`ackedConfigVersion`、`configAppliedAt`、`configError`、`inSync`。
+- 离线补传被主机确认入库后，`sync.backfillReceived/backfillAt` 记录已接收进度；叶子侧 `leafSync` 给出待补传条数、最近应用配置版本/时间/错误与最近补传确认时间。
+
 ## 几条容易踩的
 
 - **重放窗口必须按连接重置**。叶子每次重连都把加密帧序号从 0 重来；窗口若按设备复用，

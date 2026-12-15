@@ -119,7 +119,10 @@ describe("阶段 5 · 远程工具执行（真实两端）", () => {
         leaf.reportToolCaps(caps);
         expect(await waitFor(() => host.toolCapsOf(leaf.snapshot().deviceId)?.toolNames?.length === 2)).toBe(true);
         leaf.leaveHost();
-        expect(await waitFor(() => !hostMgr.toolCapsOf(leaf.snapshot().deviceId))).toBe(true);
+        // 离线后主机仍保留最后一次已知能力（标 stale），但路由必须只对在线节点生效。
+        expect(await waitFor(() => host.snapshot().members.some(m =>
+            m.deviceId === leaf.snapshot().deviceId && !m.online && m.capabilities?.stale === true))).toBe(true);
+        expect(hostMgr.toolCapsOf(leaf.snapshot().deviceId)?.mcpServers).toEqual(["filesystem", "github"]);
         expect(reports).toEqual([]); // 没用到底层事件，占位说明
     }, 20000);
 

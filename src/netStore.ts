@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { PairingRecord, ExpiryKey } from "./pairingCode";
-import type { SyncField } from "./protocol";
+import type { SyncField, NodeRuntime } from "./protocol";
 import { DEFAULT_SYNC_WHITELIST } from "./protocol";
 
 export type NetRole = "off" | "host" | "leaf";
@@ -25,6 +25,8 @@ export type LeafCredential = {
     lastSeenAt: number;
     /** 主机给出的显示名（主机可改名） */
     assignedName?: string;
+    /** 叶子最近一次配对/重连时自报的运行端与版本 */
+    runtime?: NodeRuntime;
 };
 
 export type NetState = {

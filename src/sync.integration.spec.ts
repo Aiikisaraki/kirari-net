@@ -225,5 +225,57 @@ it("叶子静默时中心主动摘除在线状态，保留配对", async () => {
     leaf["leaf"]!["stopHeartbeat"]();
     expect(host.snapshot().members.some(m => m.online)).toBe(true);
     expect(await waitFor(() => host.snapshot().members.some(m => !m.online))).toBe(true);
-    expect(host.snapshot().members.find(m => !m.online)?.runtime).toBeUndefined();
+    const offline = host.snapshot().members.find(m => !m.online);
+    expect(offline?.runtime).toEqual({ product: "core", version: "1.4.0" });
+    expect(offline?.lastSeenAt).toBeGreaterThan(0);
 }, 14000);
+
+it("主机能追踪配置同步回执，并保留节点离线后的最后已知能力", async () => {
+    let model = "v1";
+    const host = track(new NetManager(tmpDir("host"), {
+        readSyncConfig: () => ({ model }),
+    }));
+    expect((await host.startHosting()).ok).toBe(true);
+    host.setSyncWhitelist(["model"]);
+    const pushes: ConfigPush[] = [];
+    const leaf = track(new NetManager(tmpDir("leaf"), {
+        runtime: { product: "desktop", version: "1.4.0" },
+        onConfigPush: (frame) => { pushes.push(frame); },
+    }));
+    expect((await leaf.startFollowing(host.serializePairing(host.issuePairing()))).ok).toBe(true);
+    expect(await waitFor(() => pushes.length > 0)).toBe(true);
+    const leafId = leaf.snapshot().deviceId;
+    expect(typeof pushes[0].version).toBe("number");
+    expect(await waitFor(() => {
+        const m = host.snapshot().members.find(x => x.deviceId === leafId);
+        return m?.online === true && m.sync?.inSync === true && m.sync?.ackedConfigVersion === pushes[0].version;
+    })).toBe(true);
+    expect(leaf.snapshot().leafSync?.configVersion).toBe(pushes[0].version);
+    expect(leaf.snapshot().leafSync?.configAppliedAt).toBeGreaterThan(0);
+
+    model = "v2";
+    host.notifyLocalConfigChanged({ model: "v2" });
+    expect(await waitFor(() => pushes.some(f => f.patch.model === "v2"))).toBe(true);
+    const latestVersion = pushes.at(-1)!.version!;
+    expect(latestVersion).toBeGreaterThan(pushes[0].version!);
+    expect(await waitFor(() => {
+        const m = host.snapshot().members.find(x => x.deviceId === leafId);
+        return m?.sync?.ackedConfigVersion === latestVersion && m?.sync?.inSync === true;
+    })).toBe(true);
+
+    leaf.reportToolCaps({ mcpServers: ["filesystem"], skills: ["demo"], toolNames: [
+        { name: "filesystem__read", source: "mcp", owner: "filesystem" },
+    ] });
+    expect(await waitFor(() => {
+        const m = host.snapshot().members.find(x => x.deviceId === leafId);
+        return m?.capabilities?.mcpServers.includes("filesystem") === true;
+    })).toBe(true);
+    const onlineCaps = host.snapshot().members.find(x => x.deviceId === leafId)!.capabilities!;
+    expect(onlineCaps.stale).toBe(false);
+    expect(onlineCaps.updatedAt).toBeGreaterThan(0);
+    leaf.stopNetworking();
+    expect(await waitFor(() => host.snapshot().members.find(x => x.deviceId === leafId)?.online === false)).toBe(true);
+    const offline = host.snapshot().members.find(x => x.deviceId === leafId)!;
+    expect(offline.capabilities).toMatchObject({ mcpServers: ["filesystem"], skills: ["demo"], stale: true });
+    expect(offline.runtime).toEqual({ product: "desktop", version: "1.4.0" });
+}, 18000);
