@@ -31,6 +31,7 @@ import { randomBytes } from "crypto";
 export type LeafStatus = "idle" | "connecting" | "paired" | "connected" | "fallback";
 
 export type LeafEvents = {
+    sceneProvider?: () => string | undefined;
     runtime?: NodeRuntime;
     /** 状态变化，供 UI 显示 */
     onStatus?: (status: LeafStatus, detail?: string) => void;
@@ -658,6 +659,7 @@ export class LeafClient {
         }
     }
 
+    private sceneSent = false;
     private startHeartbeat(): void {
         this.stopHeartbeat();
         this.heartbeatTimer = setInterval(() => {
@@ -666,6 +668,11 @@ export class LeafClient {
             if (!this.sendFrame(ws, { type: "ping", v: PROTOCOL_VERSION, deviceId: this.deviceId })) {
                 // 发送失败，等 close 事件
                 return;
+            }
+            const scene = this.events.sceneProvider?.();
+            if (scene || this.sceneSent) {
+                this.sendFrame(ws, { type: "device_scene", v: PROTOCOL_VERSION, scene: scene || "unknown" });
+                this.sceneSent = !!scene;
             }
             // 只有收到中心的有效帧才能延长存活时间。
         }, HEARTBEAT_INTERVAL_MS);

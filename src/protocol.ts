@@ -505,6 +505,7 @@ export type ClientFrame =
     | EnrollRequest
     | PairRequest
     | PingMessage
+    | { type: "device_scene"; v: number; scene: string }
     | RelayRequest
     | RelayBackfill
     | ConfigReport

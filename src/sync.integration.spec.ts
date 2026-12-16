@@ -279,3 +279,18 @@ it("主机能追踪配置同步回执，并保留节点离线后的最后已知�
     expect(offline.capabilities).toMatchObject({ mcpServers: ["filesystem"], skills: ["demo"], stale: true });
     expect(offline.runtime).toEqual({ product: "desktop", version: "1.4.0" });
 }, 18000);
+
+it("叶子场景经组网送达，停用后清除", async () => {
+    let scene: string | undefined = "meeting";
+    const received = new Map<string, string>();
+    const host = track(new NetManager(tmpDir("host"), {
+        onDeviceScene: (id, kind) => received.set(id, kind),
+    }));
+    expect((await host.startHosting()).ok).toBe(true);
+    const leaf = track(new NetManager(tmpDir("leaf"), { sceneProvider: () => scene }));
+    expect((await leaf.startFollowing(host.serializePairing(host.issuePairing()))).ok).toBe(true);
+    const id = leaf.snapshot().deviceId;
+    expect(await waitFor(() => received.get(id) === "meeting")).toBe(true);
+    scene = undefined;
+    expect(await waitFor(() => received.get(id) === "unknown")).toBe(true);
+}, 16000);

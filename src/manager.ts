@@ -102,7 +102,9 @@ export type NetSnapshot = {
 };
 
 export type NetManagerEvents = {
+    sceneProvider?: () => string | undefined;
     runtime?: NodeRuntime;
+    onDeviceScene?: (deviceId: string, scene: string) => void;
     onSnapshot?: (snap: NetSnapshot) => void;
     /** 自动退出组网时要告知用户（避免误以为程序崩了） */
     onFallbackNotice?: (message: string) => void;
@@ -544,6 +546,7 @@ export class NetManager {
                             this.log("[net] 读取或发送接入配置失败");
                         }
                     },
+                    onDeviceScene: this.events.onDeviceScene,
                     onMembersChanged: () => {
                         this.events.onSnapshot?.(this.snapshot());
                     },
@@ -632,6 +635,7 @@ export class NetManager {
      */
     private createLeaf(): LeafClient {
         return new LeafClient(this.identity.deviceId, this.identity.name, {
+            sceneProvider: this.events.sceneProvider,
             runtime: this.events.runtime,
             onLog: (m) => this.log(m),
             onStatus: () => this.events.onSnapshot?.(this.snapshot()),

@@ -36,6 +36,7 @@ export type MemberInfo = {
 export type HostEvents = {
     /** 状态变化（成员增减、开关切换）—— 由调用方负责广播给 UI */
     onPaired?: (deviceId: string) => void;
+    onDeviceScene?: (deviceId: string, scene: string) => void;
     onMembersChanged?: (members: MemberInfo[]) => void;
     /** 有叶子接入或离开，供日志与后续阶段扩展 */
     onLog?: (message: string) => void;
@@ -654,6 +655,11 @@ export class HostServer {
                 return;
             }
 
+            if (frame.type === "device_scene") {
+                if (this.clients.get(authedDeviceId) === ws && typeof frame.scene === "string")
+                    this.events.onDeviceScene?.(authedDeviceId, frame.scene);
+                return;
+            }
             // ── 活锁路由（阶段 3）──
             if (frame.type === "relay_request") {
                 const handler = this.events.onRelayRequest;
